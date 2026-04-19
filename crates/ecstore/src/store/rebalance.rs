@@ -35,7 +35,19 @@ fn resolve_store_rebalance_pool_meta_reload_result(result: Result<()>, stage: &s
 }
 
 fn resolve_rebalance_delete_from_all_pools_result(result: Result<ObjectInfo>, bucket: &str, object: &str) -> Result<ObjectInfo> {
-    result.map_err(|err| Error::other(format!("failed to delete rebalance source object {bucket}/{object}: {err}")))
+    result.map_err(|err| {
+        // Preserve error types that have dedicated S3 wire mappings; only wrap
+        // otherwise-generic errors with rebalance context so they don't all
+        // collapse to InternalError upstream.
+        if matches!(
+            err,
+            StorageError::PreconditionFailed | StorageError::ObjectNotFound(_, _) | StorageError::VersionNotFound(_, _, _)
+        ) {
+            err
+        } else {
+            Error::other(format!("failed to delete rebalance source object {bucket}/{object}: {err}"))
+        }
+    })
 }
 
 fn rebalance_disk_set_lookup_error(pool_idx: usize, set_idx: usize, pool_count: usize) -> Error {
@@ -414,12 +426,6 @@ impl ECStore {
 
             def_pool = pinfo.clone();
             has_def_pool = true;
-            // https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html
-            if is_err_object_not_found(err)
-                && let Err(err) = opts.precondition_check(&pinfo.object_info)
-            {
-                return Err(err);
-            }
 
             if !is_err_object_not_found(err) && !is_err_version_not_found(err) {
                 return Err(err.clone());

@@ -1748,6 +1748,12 @@ impl ObjectOperations for SetDisks {
             return Ok(ObjectInfo::default());
         }
 
+        if opts.http_preconditions.is_some()
+            && let Some(err) = self.check_delete_precondition(bucket, object, &opts).await
+        {
+            return Err(err);
+        }
+
         // TODO: Lifecycle
 
         let mut version_found = true;

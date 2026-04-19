@@ -628,4 +628,44 @@ impl SetDisks {
 
         None
     }
+
+    /// Validate conditional-DELETE preconditions against the current object.
+    ///
+    /// AWS S3 supports only `If-Match` on `DeleteObject` for general-purpose
+    /// buckets (shipped 2025-09-16). `If-None-Match`, `If-Modified-Since`,
+    /// and `If-Unmodified-Since` are silently ignored on DELETE per the
+    /// AWS contract. Caller must hold the per-object write lock (see
+    /// `SetDisks::delete_object`).
+    ///
+    /// Delete-marker handling is inverted vs. `check_write_precondition`:
+    /// on PUT a delete-marker current version means "proceed to overwrite";
+    /// on DELETE with `If-Match` it must return `PreconditionFailed` — the
+    /// current-version view is "not there."
+    pub(super) async fn check_delete_precondition(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &ObjectOptions,
+    ) -> Option<StorageError> {
+        let mut opts = opts.clone();
+        let http_preconditions = opts.http_preconditions.take()?;
+        let if_match = http_preconditions.if_match_value().map(str::to_owned)?;
+        opts.no_lock = true;
+
+        match self.get_object_info(bucket, object, &opts).await {
+            Ok(oi) => {
+                if oi.delete_marker {
+                    return Some(StorageError::PreconditionFailed);
+                }
+                match oi.etag.as_deref() {
+                    Some(etag) if e_tag_matches(etag, &if_match) => None,
+                    _ => Some(StorageError::PreconditionFailed),
+                }
+            }
+            Err(StorageError::VersionNotFound(_, _, _))
+            | Err(StorageError::ObjectNotFound(_, _))
+            | Err(StorageError::ErasureReadQuorum) => Some(StorageError::ObjectNotFound(bucket.to_string(), object.to_string())),
+            Err(e) => Some(e),
+        }
+    }
 }

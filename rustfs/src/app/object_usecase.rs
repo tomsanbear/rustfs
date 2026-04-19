@@ -3162,9 +3162,13 @@ impl DefaultObjectUsecase {
         // TODO: Future optimization (separate PR) - If performance becomes critical under high delete load:
         // 1. Add a lightweight get_object_lock_info() that only fetches retention metadata
         // 2. Or use combined get-and-delete in storage layer with retention check callback
-        let get_opts: ObjectOptions = get_opts(&bucket, &key, version_id_clone, None, &req.headers)
+        let mut get_opts: ObjectOptions = get_opts(&bucket, &key, version_id_clone, None, &req.headers)
             .await
             .map_err(ApiError::from)?;
+        // Retention-check read must not enforce conditional preconditions;
+        // those are evaluated under the per-object write lock by the delete
+        // path itself (see SetDisks::check_delete_precondition).
+        get_opts.http_preconditions = None;
 
         let existing_object_info = match store.get_object_info(&bucket, &key, &get_opts).await {
             Ok(obj_info) => {
@@ -3196,6 +3200,25 @@ impl DefaultObjectUsecase {
                     }
 
                     if is_err_object_not_found(&err) || is_err_version_not_found(&err) {
+                        // Conditional DELETE (AWS, 2025-09-16): when If-Match
+                        // is set, a missing object/version must surface as 404,
+                        // not the idempotent 204. Preserve the existing
+                        // ObjectNotFound→NoSuchKey / VersionNotFound→NoSuchVersion
+                        // distinction from rustfs/src/error.rs.
+                        let if_match_set = opts
+                            .http_preconditions
+                            .as_ref()
+                            .and_then(|p| p.if_match.as_deref())
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
+                        if if_match_set {
+                            let (code, message) = if is_err_version_not_found(&err) {
+                                (S3ErrorCode::NoSuchVersion, "The specified version does not exist.")
+                            } else {
+                                (S3ErrorCode::NoSuchKey, "The specified key does not exist.")
+                            };
+                            return Err(S3Error::with_message(code, message.to_string()));
+                        }
                         // TODO: send event
 
                         return Ok(S3Response::with_status(DeleteObjectOutput::default(), StatusCode::NO_CONTENT));
